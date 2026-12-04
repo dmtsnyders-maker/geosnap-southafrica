@@ -29,6 +29,21 @@ def _parser() -> argparse.ArgumentParser:
     bc.add_argument("--pbf", default=None, help="use this local .osm.pbf instead of downloading one")
     bc.add_argument("--skip-worldpop", action="store_true")
     bc.add_argument("--verbose", action="store_true")
+    cov = sub.add_parser("coverage", help="which suburbs/sub-places/wards lie within a radius of each point (e.g. pickup points)")
+    cov.add_argument("points", help="CSV, Excel or GIS file of points with lat/lon columns")
+    cov.add_argument("--areas", default=None, help="polygon file (sub-places, suburbs), or 'wards' for the 2022 wards")
+    cov.add_argument("--census2011", default=None, help="DataFirst Census 2011 Community Profiles folder (sub-places)")
+    cov.add_argument("--sal-geometry", default=None, help="Census 2011 small-area polygons (with --census2011)")
+    cov.add_argument("--radius", type=float, default=5000, help="radius in metres (default 5000)")
+    cov.add_argument("--min-share", type=float, default=0.95, help="share of an area inside the circle to count as 'mostly inside' (default 0.95)")
+    cov.add_argument("--out", default="coverage_output", help="output folder (default coverage_output)")
+    cov.add_argument("--lat", default=None, help="latitude column, if not detected")
+    cov.add_argument("--lon", default=None, help="longitude column, if not detected")
+    cov.add_argument("--id-col", default=None, help="point ID column, if not detected")
+    cov.add_argument("--name-col", default=None, help="point name column, if not detected")
+    cov.add_argument("--sheet", default=None, help="Excel sheet name")
+    cov.add_argument("--data-dir", default=None)
+    cov.add_argument("--verbose", action="store_true")
     return p
 
 
@@ -42,6 +57,15 @@ def main(argv: list[str] | None = None) -> int:
             gdf = get_south_africa(years=args.years, province=args.province, data_dir=args.data_dir)
             print(gdf.head().to_string(index=False))
             print(f"\nRows: {len(gdf):,}; years: {sorted(gdf.year.unique().tolist())}")
+        elif command == "coverage":
+            from .coverage import pickup_coverage
+            res = pickup_coverage(args.points, args.areas, out=args.out, radius_m=args.radius, min_share=args.min_share,
+                                  census2011=args.census2011, sal_geometry=args.sal_geometry, data_dir=args.data_dir,
+                                  lat=args.lat, lon=args.lon, id_col=args.id_col, name_col=args.name_col, sheet=args.sheet)
+            s = res["summary"]
+            print(s.head(20).to_string(index=False))
+            print(f"\n{len(s):,} points; areas fully inside: {int(s['n_fully'].sum()):,}, mostly inside: "
+                  f"{int(s['n_mostly'].sum()):,}. Results in {args.out}/ (coverage.xlsx, CSVs, coverage_map.gpkg)")
         elif command == "build-cache":
             import os
             os.environ["GEOSNAP_SA_NO_PREBUILT"] = "1"

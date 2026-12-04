@@ -112,6 +112,38 @@ ct[["ward_name", "main_suburb", "suburb_count", "suburbs"]]
 
 With polygon layers, `ward_suburb_overlap()` gives area shares and `interpolate_to_suburbs()` area-weights ward counts onto suburbs (assumes even density in a ward).
 
+## Radius coverage: which suburbs are within X km of each point
+
+For questions like "which suburbs lie fully within 5 km of each of our pickup points". Straight-line distance, not
+drive time. Each circle is drawn exactly around its own point, and every area it touches gets the share of its
+surface inside the circle and a status: **fully inside** (>= 99.9%), **mostly inside** (>= `min_share`, default 95%)
+or **partly inside**.
+
+Give it a CSV or Excel file of points. It finds the latitude/longitude columns itself (`lat`/`lon`, `latitude`/`longitude`,
+a Google Maps `"lat, lon"` column, decimal commas, semicolon-separated files) and swaps them if they are the wrong way round.
+
+```bash
+# suburbs = Census 2011 sub-places, nationwide (DataFirst files, see below)
+geosnap-southafrica coverage pickup_points.csv --census2011 C:/data/census2011 --sal-geometry C:/data/SAL_SA_2011.shp
+
+# or any polygon layer you have, or the 2022 wards
+geosnap-southafrica coverage pickup_points.csv --areas SP_SA_2011.shp --radius 5000
+geosnap-southafrica coverage pickup_points.csv --areas wards
+```
+
+```python
+from geosnap_southafrica import pickup_coverage
+res = pickup_coverage("pickup_points.csv", census2011=r"C:\data\census2011", sal_geometry=r"C:\data\SAL_SA_2011.shp")
+res["summary"]   # one row per point: n_fully, n_mostly, n_partly, the suburb names, population/households covered
+res["detail"]    # one row per (point, suburb): status, share_inside, area_km2, km_to_area_centre, place names, ...
+```
+
+Output folder `coverage_output/`: `coverage.xlsx` (by point, detail, settings), the same two tables as CSV, and
+`coverage_map.gpkg` (points, circles, coverage_detail) for QGIS. `examples/pickup_coverage.py` is a ready-to-edit script
+with `examples/sample_points.csv`. Lower-level pieces: `read_points`, `radius_circles`, `coverage_within_radius`,
+`coverage_summary`. Caveat: Census 2011 sub-places are 2011 boundaries; large rural sub-places rarely fall fully inside
+a 5 km circle, which is what `min_share` is for.
+
 ## Census 2011 (income, dwellings, services, sub-places)
 
 Stats SA's 2022 ward product only has age, sex and population group. Richer variables come from Census 2011, via the

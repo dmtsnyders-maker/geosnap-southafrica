@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.0
+
+- Radius coverage: `pickup_coverage(points, areas)` and `geosnap-southafrica coverage points.csv ...` list, for each point,
+  the suburbs / sub-places / wards fully, mostly or partly inside a straight-line radius (default 5 km), with area shares,
+  population and households covered. Writes Excel, CSV and a GeoPackage. Exact geodesic circles per point.
+- `read_points` reads CSV / Excel / GIS points and finds lat/lon columns itself (Google Maps pairs, decimal commas, swapped columns).
+- `examples/pickup_coverage.py` and `examples/sample_points.csv`.
+
 ## 0.10.0
 
 - `places_2011(folder, level)`: Census 2011 indicators per sub-place, main place, municipality, district or province (no geometry needed;
