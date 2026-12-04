@@ -20,6 +20,7 @@ w  = get_south_africa(DataStore(), years=[2022], municipality="CPT", ward=[1, 2,
 | IDs | `geoid` = 8-digit ward code; `ward_name` e.g. `City of Cape Town - Ward 12`; `ward_label` e.g. `CPT_12` |
 | Derived | race shares (`pct_*`), youth / working-age / older shares, dependency and ageing ratios |
 | `population_basis` | `stats_sa_2022` (official) or `worldpop_anchored` (modelled, see below) |
+| Radius coverage | which suburbs, sub-places or wards fall within X km of your own points (see [Radius coverage](#radius-coverage-which-suburbs-are-within-x-km-of-each-point)) |
 
 ## Use it with geosnap's analysis tools
 

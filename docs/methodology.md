@@ -20,3 +20,12 @@ Wards and suburbs do not nest. Polygon suburb layers use an equal-area overlay (
 a suburb is listed if >= 5% of the ward or >= 50% of the suburb lies in it). Point layers (OSM) use point-in-ward,
 nearest the ward centre first. `interpolate_to_suburbs` uses area-weighted interpolation (tobler) and assumes even
 density inside each ward.
+
+## Radius coverage
+`coverage_within_radius` draws a circle of the chosen radius around each point in an azimuthal equidistant projection
+centred on that point, so the radius is a true geodesic distance anywhere in the country (vertices lie on the circle,
+so the polygon never reaches past the radius). Areas touching the circle are found with a spatial index, and the share
+of each area inside the circle is measured in an equal-area projection (EPSG:6933). An area is "fully inside" at
+99.9% or more (to allow for boundary slivers), "mostly inside" at `min_share` or more (default 95%), otherwise
+"partly inside". Population and household totals in the summary add up the fully and mostly inside areas only.
+Distances are straight-line, not travel time.
