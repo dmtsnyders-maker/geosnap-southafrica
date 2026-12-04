@@ -68,23 +68,28 @@ def count_points_by_ward(points: gpd.GeoDataFrame, wards: gpd.GeoDataFrame, *, i
     return counts.reset_index()
 
 
+def ensure_pbf(raw_dir: str | Path) -> Path:
+    """Local path of south-africa-latest.osm.pbf in ``raw_dir``, downloaded (about 500 MB) if it is not there yet."""
+    dest = Path(raw_dir) / "south-africa-latest.osm.pbf"
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    errors = []
+    for url in MIRROR_URLS:
+        try:
+            return download_file(url, dest, timeout=1800)
+        except Exception as exc:  # noqa: BLE001 - try the next mirror
+            errors.append(f"{url}: {exc}")
+    raise RuntimeError(
+        "Could not download the OpenStreetMap extract automatically:\n  " + "\n  ".join(errors)
+        + "\nDownload south-africa-latest.osm.pbf in your browser from "
+          "https://download.geofabrik.de/africa/south-africa.html and re-run with --pbf <that file>.")
+
+
 def build_amenity_table(wards: gpd.GeoDataFrame, out_path: str | Path, *, pbf_path: str | Path | None = None,
                         raw_dir: str | Path | None = None) -> Path:
     """Count amenities per ward from a PBF (downloaded from Geofabrik when not given) and save Parquet."""
     if pbf_path is None:
-        dest = Path(raw_dir or ".") / "south-africa-latest.osm.pbf"
-        errors = []
-        for url in MIRROR_URLS:
-            try:
-                pbf_path = download_file(url, dest, timeout=1800)
-                break
-            except Exception as exc:  # noqa: BLE001 - try the next mirror
-                errors.append(f"{url}: {exc}")
-        if pbf_path is None:
-            raise RuntimeError(
-                "Could not download the OpenStreetMap extract automatically:\n  " + "\n  ".join(errors)
-                + "\nDownload south-africa-latest.osm.pbf in your browser from "
-                  "https://download.geofabrik.de/africa/south-africa.html and re-run with --pbf <that file>.")
+        pbf_path = ensure_pbf(raw_dir or ".")
     table = count_points_by_ward(read_pbf_points(pbf_path), wards)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)

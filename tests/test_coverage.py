@@ -94,7 +94,7 @@ def test_pickup_coverage_writes_outputs(tmp_path):
         assert (tmp_path / "out" / name).exists()
     assert len(res["summary"]) == 2
     layers = gpd.list_layers(tmp_path / "out" / "coverage_map.gpkg")["name"].tolist()
-    assert {"points", "circles", "coverage_detail"} <= set(layers)
+    assert {"points", "catchments", "coverage_detail", "coverage_gaps"} <= set(layers)
 
 
 def test_cli_coverage(tmp_path, capsys):

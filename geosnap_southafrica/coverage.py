@@ -2,11 +2,14 @@
 
 Built for questions like "which suburbs lie fully within 5 km of each of our pickup points?".
 
-* :func:`read_points`           - read a CSV / Excel / GIS file of points, finding the lat/lon columns itself.
-* :func:`radius_circles`        - an exact circle of ``radius_m`` around each point.
-* :func:`coverage_within_radius` - long table: one row per (point, area) with the share of the area inside.
-* :func:`coverage_summary`      - one row per point: counts and names of areas fully / mostly inside.
-* :func:`pickup_coverage`       - all of the above in one call, written to CSV, Excel and a GeoPackage.
+* :func:`read_points`            - read a CSV / Excel / GIS file of points, finding the lat/lon columns itself.
+* :func:`radius_circles`         - an exact circle of ``radius_m`` around each point.
+* :func:`make_catchments`        - circles, or drive / walk time catchments (see :mod:`.network`).
+* :func:`coverage_of_catchments` - long table: one row per (point, area) with the share of the area inside.
+* :func:`coverage_within_radius` - the same for straight-line circles, from points.
+* :func:`coverage_summary`       - one row per point: counts and names of areas fully / mostly inside.
+* :func:`coverage_gaps`          - every area near your points with how much of it ANY catchment covers.
+* :func:`pickup_coverage`        - all of the above in one call, written to Excel, CSV, GeoPackage and HTML.
 
 Distances are straight-line (geodesic), not drive time. Each circle is drawn in an azimuthal
 equidistant projection centred on its own point, so 5 km is 5 km anywhere in the country.
@@ -35,7 +38,7 @@ STATUS_ORDER = ["fully inside", "mostly inside", "partly inside"]
 
 _LAT = ("lat", "latitude", "y", "lat_dd", "gps_lat", "gps_latitude", "y_coord")
 _LON = ("lon", "lng", "long", "longitude", "x", "lon_dd", "gps_lon", "gps_long", "gps_longitude", "x_coord")
-_ID = ("point_id", "pickup_id", "pickup_point_id", "store_id", "site_id", "id", "code", "store_code", "site_code")
+_ID = ("point_id", "pickup_id", "pickup_point_id", "store_id", "site_id", "id", "store_code", "site_code")
 _NAME = ("point_name", "pickup_name", "pickup_point", "store_name", "site_name", "name", "store", "site", "description")
 _PAIR = re.compile(r"^\s*\(?\s*(-?\d+(?:\.\d+)?)\s*[,;]\s*(-?\d+(?:\.\d+)?)\s*\)?\s*$")
 
@@ -92,18 +95,28 @@ def _read_table(source, sheet=None) -> pd.DataFrame | gpd.GeoDataFrame:
 
 
 def read_points(source, *, lat: str | None = None, lon: str | None = None, id_col: str | None = None,
-                name_col: str | None = None, sheet: str | None = None) -> gpd.GeoDataFrame:
+                name_col: str | None = None, sheet: str | None = None, geocode: bool = False,
+                address_col: str | None = None, geocoder=None) -> gpd.GeoDataFrame:
     """Read points from a CSV, Excel sheet, GIS file, DataFrame or GeoDataFrame.
 
     Latitude / longitude columns are found by name (lat, latitude, y, lon, lng, longitude, x, ...), or from a
     single column holding "lat, lon" pairs as copied from Google Maps. Decimal commas are accepted. If the
     columns look swapped (the points only land in South Africa when swapped), they are swapped with a warning.
+    With ``geocode=True`` a table with addresses but no coordinates is geocoded first (see :mod:`.geocode`).
     Returns a GeoDataFrame in EPSG:4326 with ``point_id``, ``point_name`` (if found), ``lat``, ``lon``.
     """
     raw = _read_table(source, sheet)
     if raw.empty:
         raise ValueError("The points table is empty.")
     cols = list(raw.columns)
+    if geocode and not (lat or lon) and not (_find(cols, _LAT, None, "") and _find(cols, _LON, None, "")):
+        from .geocode import geocode_addresses
+        raw = geocode_addresses(raw, address_col=address_col, geocoder=geocoder)
+        bad = raw["geocode_status"] != "ok"
+        if bad.any():
+            log.warning("%d address(es) could not be geocoded and are skipped: %s", int(bad.sum()),
+                        list(raw.index[bad][:10]))
+        cols = list(raw.columns)
 
     if isinstance(raw, gpd.GeoDataFrame) and raw.geometry.notna().any() and not (lat or lon):
         g = raw.to_crs(4326) if raw.crs else raw.set_crs(4326)
@@ -223,51 +236,60 @@ def _prepare_areas(areas, area_id: str | None, area_name: str | None) -> tuple[g
 
 
 # ----------------------------------------------------------------------------------------------- core
-def coverage_within_radius(points, areas, *, radius_m: float = 5000, min_share: float = 0.95,
-                           area_id: str | None = None, area_name: str | None = None,
-                           keep: list[str] | tuple[str, ...] | None = DEFAULT_KEEP, **read_kwargs) -> pd.DataFrame:
-    """One row per (point, area) that the point's circle touches.
+def _distance_km(lon1, lat1, lon2, lat2) -> np.ndarray:
+    _, _, d = Geod(ellps="WGS84").inv(np.asarray(lon1, float), np.asarray(lat1, float),
+                                      np.asarray(lon2, float), np.asarray(lat2, float))
+    return np.asarray(d) / 1000.0
 
-    ``share_inside`` is the fraction of the area's own surface that lies inside the circle, and
+
+def coverage_of_catchments(catchments: gpd.GeoDataFrame, areas, *, min_share: float = 0.95,
+                           area_id: str | None = None, area_name: str | None = None,
+                           keep: list[str] | tuple[str, ...] | None = DEFAULT_KEEP) -> pd.DataFrame:
+    """One row per (catchment, area) that touch: the share of the area's own surface inside the catchment.
+
+    ``catchments`` is a polygon GeoDataFrame with a ``point_id`` column (and ``point_name``, ``lat``, ``lon`` if
+    known), such as :func:`radius_circles` or :func:`~geosnap_southafrica.network.travel_time_catchments` return.
     ``status`` is "fully inside" (>= 99.9%), "mostly inside" (>= ``min_share``) or "partly inside".
-    ``points`` is anything :func:`read_points` reads; ``areas`` is a polygon GeoDataFrame or file
-    (Census 2011 sub-places from :func:`subplaces_2011`, wards from :func:`get_south_africa`, any suburb layer).
     """
     if not 0 < min_share <= 1:
         raise ValueError("min_share must be between 0 and 1.")
-    pts = _as_points(points, **read_kwargs)
-    circles = radius_circles(pts, radius_m)
+    if "point_id" not in catchments.columns:
+        raise ValueError("catchments need a point_id column.")
+    cat = catchments.reset_index(drop=True)
+    cat = cat.to_crs(4326) if cat.crs else cat.set_crs(4326)
     ar, id_c, name_c = _prepare_areas(areas, area_id, area_name)
     keep_cols = [c for c in (keep or []) if c in ar.columns and c not in (id_c, name_c)]
 
-    pairs = gpd.sjoin(circles[["point_id", "geometry"]], ar[[id_c, ar.geometry.name]], predicate="intersects",
-                      how="inner")
-    base_cols = ["point_id"] + (["point_name"] if "point_name" in pts.columns else []) + [
+    has_name = "point_name" in cat.columns
+    base_cols = ["point_id"] + (["point_name"] if has_name else []) + [
         "area_id", "area_name", "status", "share_inside", "area_km2", "km_to_area_centre"]
+    pairs = gpd.sjoin(cat[["point_id", cat.geometry.name]], ar[[id_c, ar.geometry.name]], predicate="intersects",
+                      how="inner")
     if pairs.empty:
-        log.warning("No area touches any %g m circle.", radius_m)
+        log.warning("No area touches any catchment.")
         return pd.DataFrame(columns=base_cols + keep_cols)
 
-    c_eq = circles.to_crs(AREA_CRS).geometry.values
+    c_eq = cat.to_crs(AREA_CRS).geometry.values
     a_eq = ar.to_crs(AREA_CRS).geometry.values
     ci, ai = pairs.index.to_numpy(), pairs["index_right"].to_numpy()
     a_area = shapely.area(a_eq[ai])
     inter = shapely.area(shapely.intersection(c_eq[ci], a_eq[ai]))
     share = np.where(a_area > 0, inter / np.maximum(a_area, 1e-12), 0.0)
 
-    centre = ar.geometry.representative_point().values[ai]
-    _, _, dist = Geod(ellps="WGS84").inv(pts["lon"].to_numpy()[ci], pts["lat"].to_numpy()[ci],
-                                         shapely.get_x(centre), shapely.get_y(centre))
-
-    out = pd.DataFrame({"point_id": pts["point_id"].to_numpy()[ci]})
-    if "point_name" in pts.columns:
-        out["point_name"] = pts["point_name"].to_numpy()[ci]
+    out = pd.DataFrame({"point_id": cat["point_id"].to_numpy()[ci]})
+    if has_name:
+        out["point_name"] = cat["point_name"].to_numpy()[ci]
     out["area_id"] = ar[id_c].astype(str).to_numpy()[ai]
     out["area_name"] = ar[name_c].astype(str).to_numpy()[ai]
     out["status"] = np.select([share >= FULL_SHARE, share >= min_share], STATUS_ORDER[:2], STATUS_ORDER[2])
     out["share_inside"] = np.round(share, 4)
     out["area_km2"] = np.round(a_area / 1e6, 3)
-    out["km_to_area_centre"] = np.round(dist / 1000, 2)
+    if {"lat", "lon"} <= set(cat.columns):
+        centre = ar.geometry.representative_point().values[ai]
+        out["km_to_area_centre"] = np.round(_distance_km(cat["lon"].to_numpy()[ci], cat["lat"].to_numpy()[ci],
+                                                         shapely.get_x(centre), shapely.get_y(centre)), 2)
+    else:
+        out["km_to_area_centre"] = np.nan
     for c in keep_cols:
         out[c] = ar[c].to_numpy()[ai]
 
@@ -278,18 +300,34 @@ def coverage_within_radius(points, areas, *, radius_m: float = 5000, min_share: 
     return out.reset_index(drop=True)
 
 
+def coverage_within_radius(points, areas, *, radius_m: float = 5000, min_share: float = 0.95,
+                           area_id: str | None = None, area_name: str | None = None,
+                           keep: list[str] | tuple[str, ...] | None = DEFAULT_KEEP, **read_kwargs) -> pd.DataFrame:
+    """One row per (point, area) that the point's circle touches.
+
+    ``share_inside`` is the fraction of the area's own surface that lies inside the circle, and
+    ``status`` is "fully inside" (>= 99.9%), "mostly inside" (>= ``min_share``) or "partly inside".
+    ``points`` is anything :func:`read_points` reads; ``areas`` is a polygon GeoDataFrame or file
+    (Census 2011 sub-places from :func:`subplaces_2011`, wards from :func:`get_south_africa`, any suburb layer).
+    """
+    pts = _as_points(points, **read_kwargs)
+    return coverage_of_catchments(radius_circles(pts, radius_m), areas, min_share=min_share, area_id=area_id,
+                                  area_name=area_name, keep=keep)
+
+
 def coverage_summary(detail: pd.DataFrame, points=None) -> pd.DataFrame:
     """One row per point: how many areas are fully / mostly / partly inside, their names, and (when the
     area layer carries them) the population and households of the fully + mostly inside areas.
 
-    Pass ``points`` so points whose circle touches nothing still get a row.
+    Pass ``points`` so points whose catchment touches nothing still get a row.
     """
     ids = pd.Series(detail["point_id"].unique(), name="point_id")
+    pts = None
     if points is not None:
         pts = _as_points(points)
         ids = pts["point_id"]
     out = pd.DataFrame({"point_id": ids.values})
-    if points is not None and "point_name" in pts.columns:
+    if pts is not None and "point_name" in pts.columns:
         out["point_name"] = pts["point_name"].values
     elif "point_name" in detail.columns:
         out = out.merge(detail[["point_id", "point_name"]].drop_duplicates("point_id"), on="point_id", how="left")
@@ -309,59 +347,202 @@ def coverage_summary(detail: pd.DataFrame, points=None) -> pd.DataFrame:
     return out
 
 
+# ----------------------------------------------------------------------------------------------- gaps
+GAP_ORDER = ["fully covered", "mostly covered", "partly covered", "not covered"]
+
+
+def _nearest_points(lon, lat, pts: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Index of and great-circle km to the nearest point, for each (lon, lat)."""
+    from sklearn.neighbors import BallTree
+
+    tree = BallTree(np.radians(np.c_[pts["lat"].to_numpy(), pts["lon"].to_numpy()]), metric="haversine")
+    dist, idx = tree.query(np.radians(np.c_[np.asarray(lat, float), np.asarray(lon, float)]), k=1)
+    return idx[:, 0], dist[:, 0] * 6371.0088
+
+
+def coverage_gaps(catchments: gpd.GeoDataFrame, areas, *, min_share: float = 0.95, within_km: float | None = None,
+                  area_id: str | None = None, area_name: str | None = None,
+                  keep: list[str] | tuple[str, ...] | None = DEFAULT_KEEP) -> gpd.GeoDataFrame:
+    """Every area with how much of it is covered by ANY catchment, so the uncovered ones stand out.
+
+    ``share_covered`` uses the union of all catchments, so overlapping catchments are not double counted.
+    ``status`` is "fully covered", "mostly covered" (>= ``min_share``), "partly covered" or "not covered", and
+    ``nearest_point`` / ``km_to_nearest_point`` say which point is closest (straight line, from the area's centre).
+    ``within_km`` limits the table to areas whose centre is within that distance of a point (your service region);
+    leave it as None to test every area you pass in.
+    """
+    cat = catchments.reset_index(drop=True)
+    cat = cat.to_crs(4326) if cat.crs else cat.set_crs(4326)
+    ar, id_c, name_c = _prepare_areas(areas, area_id, area_name)
+    keep_cols = [c for c in (keep or []) if c in ar.columns and c not in (id_c, name_c)]
+    centre = ar.geometry.representative_point()
+    if {"lat", "lon"} <= set(cat.columns):
+        pts = cat
+    else:
+        rp = cat.geometry.representative_point()
+        pts = cat.assign(lat=rp.y, lon=rp.x)
+    near_i, near_km = _nearest_points(centre.x, centre.y, pts)
+    if within_km is not None:
+        mask = near_km <= within_km
+        ar, centre, near_i, near_km = ar[mask].reset_index(drop=True), centre[mask], near_i[mask], near_km[mask]
+
+    union = shapely.union_all(cat.to_crs(AREA_CRS).geometry.values)
+    a_eq = ar.to_crs(AREA_CRS).geometry.values
+    a_area = shapely.area(a_eq)
+    hit = shapely.intersects(a_eq, union)
+    inter = np.zeros(len(ar))
+    if hit.any():
+        inter[hit] = shapely.area(shapely.intersection(a_eq[hit], union))
+    share = np.where(a_area > 0, inter / np.maximum(a_area, 1e-12), 0.0)
+
+    out = gpd.GeoDataFrame({"area_id": ar[id_c].astype(str).to_numpy(), "area_name": ar[name_c].astype(str).to_numpy()},
+                           geometry=ar.geometry.values, crs=4326)
+    out["status"] = np.select([share >= FULL_SHARE, share >= min_share, share > 1e-6], GAP_ORDER[:3], GAP_ORDER[3])
+    out["share_covered"] = np.round(share, 4)
+    out["area_km2"] = np.round(a_area / 1e6, 3)
+    out["nearest_point"] = pts["point_id"].to_numpy()[near_i]
+    out["km_to_nearest_point"] = np.round(near_km, 2)
+    for c in keep_cols:
+        out[c] = ar[c].to_numpy()
+    out["status"] = pd.Categorical(out["status"], GAP_ORDER, ordered=True)
+    out = out.sort_values(["status", "km_to_nearest_point"], ascending=[False, True])
+    out["status"] = out["status"].astype(str)
+    cols = [c for c in out.columns if c != "geometry"] + ["geometry"]
+    return out[cols].reset_index(drop=True)
+
+
+def gap_totals(gaps: pd.DataFrame) -> pd.DataFrame:
+    """How many areas (and people / households, where known) fall in each coverage status."""
+    agg = {"areas": ("area_id", "size"), "area_km2": ("area_km2", "sum")}
+    for c in ("population", "households"):
+        if c in gaps.columns:
+            agg[c] = (c, "sum")
+    t = pd.DataFrame(gaps).groupby("status").agg(**agg).reindex(GAP_ORDER).fillna(0).reset_index()
+    for c in ("population", "households"):
+        if c in t.columns:
+            total = t[c].sum()
+            t[f"pct_{c}"] = np.round(100 * t[c] / total, 1) if total else 0.0
+    return t
+
+
+# ----------------------------------------------------------------------------------------------- catchments
+def make_catchments(points, *, mode: str = "radius", radius_m: float = 5000, minutes: float = 5,
+                    graph=None, data_dir=None, **kwargs) -> gpd.GeoDataFrame:
+    """Catchment polygons per point: ``mode="radius"`` (straight line), ``"drive"`` or ``"walk"`` (travel time
+    on the OpenStreetMap road network, see :mod:`geosnap_southafrica.network`)."""
+    pts = _as_points(points)
+    mode = mode.lower()
+    if mode == "radius":
+        return radius_circles(pts, radius_m)
+    if mode in ("drive", "walk", "bike"):
+        from .network import travel_time_catchments
+        return travel_time_catchments(pts, minutes=minutes, mode=mode, graph=graph, data_dir=data_dir, **kwargs)
+    raise ValueError("mode must be 'radius', 'drive', 'walk' or 'bike'.")
+
+
 # ----------------------------------------------------------------------------------------------- one call
 def _resolve_areas(areas, census2011, sal_geometry, data_dir):
     if isinstance(areas, str) and areas.lower() == "wards":
         from .connector import get_south_africa
         return get_south_africa(years=[2022], data_dir=data_dir)
+    if isinstance(areas, str) and areas.lower() in ("subplaces", "suburbs"):
+        from .places import south_africa_subplaces
+        return south_africa_subplaces(census2011=census2011, sal_geometry=sal_geometry, data_dir=data_dir)
     if areas is None:
         if census2011 is None or sal_geometry is None:
             raise ValueError("Give an area layer (areas=...), areas='wards', or census2011= and sal_geometry= "
                              "for Census 2011 sub-places (suburbs).")
-        from .census2011 import subplaces_2011
-        return subplaces_2011(census2011, sal_geometry)
+        from .places import south_africa_subplaces
+        return south_africa_subplaces(census2011=census2011, sal_geometry=sal_geometry, data_dir=data_dir)
     return areas
 
 
+def _write_gpkg(path: Path, layers: dict[str, gpd.GeoDataFrame]) -> None:
+    if path.exists():
+        path.unlink()
+    for name, g in layers.items():
+        if g is not None and not g.empty:
+            g.to_file(path, layer=name, driver="GPKG")
+
+
 def pickup_coverage(points, areas=None, *, out: str | Path = "coverage_output", radius_m: float = 5000,
-                    min_share: float = 0.95, census2011=None, sal_geometry=None, data_dir=None,
+                    min_share: float = 0.95, mode: str = "radius", minutes: float = 5, graph=None,
+                    census2011=None, sal_geometry=None, data_dir=None, population_year: int | None = None,
+                    worldpop=None, gaps: bool = True, gap_within_km: float | None = None, html_map: bool = True,
                     area_id: str | None = None, area_name: str | None = None, **read_kwargs) -> dict:
-    """Everything in one call: read the points, test every area against a ``radius_m`` circle, write the results.
+    """Everything in one call: read the points, build a catchment around each, test every area, write the results.
+
+    Catchments: ``mode="radius"`` with ``radius_m`` (straight line, the default), or ``mode="drive"`` / ``"walk"``
+    with ``minutes`` (travel time on the OpenStreetMap road network; needs ``pip install osmnx`` unless you pass
+    ``graph``).
 
     Areas, in order of preference:
       * ``census2011=<DataFirst folder>, sal_geometry=<small-area shapefile>``: Census 2011 sub-places (suburbs);
       * ``areas="wards"``: the 4,468 wards with Census 2022 population (downloaded on first use);
       * ``areas=<file or GeoDataFrame>``: any polygon layer, e.g. a sub-place shapefile or a city's suburbs.
 
-    Writes to ``out/``: ``coverage_by_point.csv``, ``coverage_detail.csv``, ``coverage.xlsx`` (both tables)
-    and ``coverage_map.gpkg`` (layers: points, circles, coverage_detail) for QGIS.
-    Returns ``{"points", "circles", "detail", "summary"}``.
+    ``population_year`` (2015-2030) adds WorldPop population inside each catchment and the unique total across all
+    of them (``worldpop=`` a local raster to skip the download). ``gaps`` adds the areas near your points that no
+    catchment covers (within ``gap_within_km``, default twice the reach). ``html_map`` writes an interactive map
+    (needs folium).
+
+    Writes to ``out/``: ``coverage.xlsx``, ``coverage_by_point.csv``, ``coverage_detail.csv``, ``coverage_gaps.csv``,
+    ``coverage_map.gpkg`` (points, catchments, coverage_detail, coverage_gaps) and ``coverage_map.html``.
+    Returns a dict with ``points``, ``catchments``, ``detail``, ``summary`` and, when asked, ``gaps``,
+    ``gap_totals`` and ``population``.
     """
     pts = read_points(points, **read_kwargs)
     area_layer = _resolve_areas(areas, census2011, sal_geometry, data_dir)
     ar, id_c, name_c = _prepare_areas(area_layer, area_id, area_name)
-    detail = coverage_within_radius(pts, ar, radius_m=radius_m, min_share=min_share, area_id=id_c, area_name=name_c)
+    catchments = make_catchments(pts, mode=mode, radius_m=radius_m, minutes=minutes, graph=graph, data_dir=data_dir)
+    detail = coverage_of_catchments(catchments, ar, min_share=min_share, area_id=id_c, area_name=name_c)
     summary = coverage_summary(detail, pts)
-    circles = radius_circles(pts, radius_m)
+    res = {"points": pts, "catchments": catchments, "circles": catchments, "detail": detail, "summary": summary}
+
+    if population_year is not None or worldpop is not None:
+        from .population import population_in_catchments
+        pop = population_in_catchments(catchments, year=population_year or 2025, raster=worldpop, data_dir=data_dir)
+        summary = summary.merge(pop["by_point"][["point_id", "worldpop"]], on="point_id", how="left")
+        res.update(summary=summary, population=pop)
+
+    if gaps:
+        reach_km = radius_m / 1000 if mode == "radius" else minutes * {"walk": 4.8, "bike": 15}.get(mode, 40) / 60
+        g = coverage_gaps(catchments, ar, min_share=min_share, within_km=gap_within_km or 2 * reach_km,
+                          area_id=id_c, area_name=name_c)
+        res.update(gaps=g, gap_totals=gap_totals(g))
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     summary.to_csv(out / "coverage_by_point.csv", index=False)
     detail.to_csv(out / "coverage_detail.csv", index=False)
+    if gaps:
+        pd.DataFrame(res["gaps"].drop(columns="geometry")).to_csv(out / "coverage_gaps.csv", index=False)
+    settings = {"catchment": mode, "radius_m" if mode == "radius" else "minutes": radius_m if mode == "radius" else minutes,
+                "min_share (mostly inside)": min_share, "fully inside": FULL_SHARE, "points": len(pts),
+                "areas tested": len(ar)}
+    if "population" in res:
+        settings.update({"worldpop year": res["population"]["year"],
+                         "worldpop unique total": round(res["population"]["unique_total"])})
     with pd.ExcelWriter(out / "coverage.xlsx") as xl:
         summary.to_excel(xl, sheet_name="by point", index=False)
         detail.to_excel(xl, sheet_name="detail", index=False)
-        pd.DataFrame({"setting": ["radius_m", "min_share (mostly inside)", "fully inside", "points", "areas tested"],
-                      "value": [radius_m, min_share, FULL_SHARE, len(pts), len(ar)]}).to_excel(
+        if gaps:
+            res["gap_totals"].to_excel(xl, sheet_name="gap totals", index=False)
+            pd.DataFrame(res["gaps"].drop(columns="geometry")).to_excel(xl, sheet_name="gaps", index=False)
+        pd.DataFrame({"setting": list(settings), "value": list(settings.values())}).to_excel(
             xl, sheet_name="settings", index=False)
-    gpkg = out / "coverage_map.gpkg"
-    if gpkg.exists():
-        gpkg.unlink()
-    pts.to_file(gpkg, layer="points", driver="GPKG")
-    circles.to_file(gpkg, layer="circles", driver="GPKG")
+
+    gdetail = None
     if not detail.empty:
         geo = ar[[id_c, ar.geometry.name]].assign(area_id=ar[id_c].astype(str))[["area_id", ar.geometry.name]]
         gdetail = gpd.GeoDataFrame(detail.merge(geo, on="area_id", how="left"), geometry=ar.geometry.name, crs=4326)
-        gdetail.to_file(gpkg, layer="coverage_detail", driver="GPKG")
+    _write_gpkg(out / "coverage_map.gpkg", {"points": pts, "catchments": catchments, "coverage_detail": gdetail,
+                                            "coverage_gaps": res.get("gaps")})
+    if html_map:
+        try:
+            from .maps import explore_coverage
+            explore_coverage(res, path=out / "coverage_map.html", areas=ar.rename(columns={id_c: "area_id"}))
+        except ImportError:
+            log.info("Skipping the HTML map (pip install folium to get it).")
     log.info("Wrote coverage for %d points to %s", len(pts), out.resolve())
-    return {"points": pts, "circles": circles, "detail": detail, "summary": summary}
+    return res
