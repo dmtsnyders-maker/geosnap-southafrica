@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.12.0
+
+- Travel-time catchments: `travel_time_catchments()` and `coverage --mode drive|walk|bike --minutes N` build catchments
+  on the OpenStreetMap road network (osmnx, cached), with a `speed_factor` for slower real-world driving.
+- Population: `population_in_catchments()` and `coverage --population-year` count WorldPop people inside each catchment
+  and inside at least one, so overlaps are not double counted.
+- Coverage gaps: `coverage_gaps()` and `gap_totals()` show which areas near your points nothing covers. Now part of
+  `pickup_coverage` output (Excel sheets, CSV, GeoPackage layer).
+- Site selection: `select_sites()` and the `select-sites` command (greedy or exact maximal covering, existing sites
+  counted first), `nearest_point_catchments()` (straight line or by road) and `voronoi_catchments()`.
+- Geocoding: `geocode_addresses()`, the `geocode` command and `--geocode` on coverage, via Nominatim with caching.
+- National suburb layers: `south_africa_subplaces()` / `south_africa_places()` build and cache every Census 2011
+  sub-place or town; `osm_place_polygons()` gives open OSM place polygons; the `suburbs` command exports either.
+- HTML maps: `explore_coverage()`; `pickup_coverage` writes `coverage_map.html` when folium is installed.
+- Teaching: seven notebooks in `examples/teaching/` with Colab badges, a real Cape Town demo dataset (`load_demo()`,
+  built with `build-demo`), and a test that runs every notebook.
+- Housekeeping: optional extras (`network`, `maps`, `osm`, `teaching`, `all`), Python 3.13 in CI, CLI errors logged
+  properly, directly used dependencies declared.
+
 ## 0.11.0
 
 - Radius coverage: `pickup_coverage(points, areas)` and `geosnap-southafrica coverage points.csv ...` list, for each point,

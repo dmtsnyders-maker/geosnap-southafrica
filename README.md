@@ -20,7 +20,9 @@ w  = get_south_africa(DataStore(), years=[2022], municipality="CPT", ward=[1, 2,
 | IDs | `geoid` = 8-digit ward code; `ward_name` e.g. `City of Cape Town - Ward 12`; `ward_label` e.g. `CPT_12` |
 | Derived | race shares (`pct_*`), youth / working-age / older shares, dependency and ageing ratios |
 | `population_basis` | `stats_sa_2022` (official) or `worldpop_anchored` (modelled, see below) |
-| Radius coverage | which suburbs, sub-places or wards fall within X km of your own points (see [Radius coverage](#radius-coverage-which-suburbs-are-within-x-km-of-each-point)) |
+| Coverage tools | which suburbs, sub-places or wards fall within X km or N minutes (drive / walk) of your own points, people covered, gaps, best new sites (see [Coverage and catchments](#radius-coverage-which-suburbs-are-within-x-km-of-each-point)) |
+| National suburb layers | every Census 2011 sub-place (suburb) or town as polygons, or open OpenStreetMap place polygons (see [National suburb layers](#national-suburb-layers)) |
+| Teaching | seven notebooks and a small real Cape Town demo dataset that needs no login (see [Teaching notebooks](#teaching-notebooks-and-demo-data)) |
 
 ## Use it with geosnap's analysis tools
 
@@ -139,11 +141,93 @@ res["summary"]   # one row per point: n_fully, n_mostly, n_partly, the suburb na
 res["detail"]    # one row per (point, suburb): status, share_inside, area_km2, km_to_area_centre, place names, ...
 ```
 
-Output folder `coverage_output/`: `coverage.xlsx` (by point, detail, settings), the same two tables as CSV, and
-`coverage_map.gpkg` (points, circles, coverage_detail) for QGIS. `examples/pickup_coverage.py` is a ready-to-edit script
+Output folder `coverage_output/`: `coverage.xlsx` (by point, detail, gap totals, gaps, settings), the same tables as CSV,
+`coverage_map.gpkg` (points, catchments, coverage_detail, coverage_gaps) for QGIS and `coverage_map.html`, an interactive
+map that opens in any browser (needs `pip install folium`). `examples/pickup_coverage.py` is a ready-to-edit script
 with `examples/sample_points.csv`. Lower-level pieces: `read_points`, `radius_circles`, `coverage_within_radius`,
 `coverage_summary`. Caveat: Census 2011 sub-places are 2011 boundaries; large rural sub-places rarely fall fully inside
 a 5 km circle, which is what `min_share` is for.
+
+### Travel time instead of distance
+
+A circle ignores rivers, railways and one-way streets. `--mode drive` or `--mode walk` builds each catchment from the
+OpenStreetMap road network instead (downloaded once per area and cached; needs `pip install "geosnap-southafrica[network]"`):
+
+```bash
+geosnap-southafrica coverage pickup_points.csv --areas wards --mode drive --minutes 5
+```
+
+```python
+from geosnap_southafrica import travel_time_catchments
+drive = travel_time_catchments("pickup_points.csv", minutes=5, mode="drive", speed_factor=0.7)
+```
+
+Driving speeds come from OSM speed limits (with fallbacks by road type), which overstate real urban speeds, so
+`speed_factor` slows every road down (0.7 = 30% slower). This is free-flow travel, not peak-hour traffic. Pass `graph=`
+to use your own network. Any catchments (circles, drive, walk) go into `coverage_of_catchments`, `coverage_gaps` and
+`population_in_catchments`.
+
+### People covered, and who is left out
+
+```bash
+geosnap-southafrica coverage pickup_points.csv --areas wards --radius 5000 --population-year 2025
+```
+
+`--population-year` adds WorldPop's 100 m population inside each catchment and the total inside at least one catchment
+(so people near two points are counted once). The gaps table lists every area near your points with how much of it any
+catchment covers: fully, mostly, partly or not covered, its nearest point and the distance to it. `gap_totals` adds up
+areas and people per status.
+
+### Where should the next sites go?
+
+```bash
+geosnap-southafrica select-sites candidates.csv --areas wards --n 5 --radius 5000 --existing pickup_points.csv
+```
+
+`select_sites` picks the candidates that together cover the most people within the radius (the maximal covering
+location problem). The default greedy method is fast and close to optimal; `--method mclp` solves it exactly with an
+optimisation solver. Existing points are counted first, so new sites go where the gaps are. `nearest_point_catchments`
+assigns each area to its closest point, in a straight line or by travel time on a road graph, and `voronoi_catchments`
+draws the classic Thiessen polygons.
+
+### Addresses instead of coordinates
+
+```bash
+geosnap-southafrica geocode addresses.csv          # writes addresses_geocoded.csv
+geosnap-southafrica coverage addresses.csv --geocode --areas wards
+```
+
+Uses OpenStreetMap's Nominatim at one request a second with every answer cached (their usage policy). Fine for a few
+hundred addresses; for thousands, pass your own geocoder function to `geocode_addresses(geocoder=...)`.
+
+## National suburb layers
+
+```bash
+# every Census 2011 sub-place (about 22,000 suburbs, townships and villages) with census indicators
+geosnap-southafrica suburbs --census2011 C:/data/census2011 --sal-geometry C:/data/SAL_SA_2011.shp --out south_africa_suburbs.gpkg
+geosnap-southafrica suburbs --level main_place --out south_africa_towns.geojson
+
+# open OpenStreetMap suburb / town polygons, no login
+geosnap-southafrica suburbs --source osm --out osm_places.gpkg
+```
+
+The Census 2011 layer is built on your machine from the free DataFirst files and cached, so later calls
+(`south_africa_subplaces()`, or `--areas subplaces` in the coverage command) need no paths. It is not published
+because Stats SA and DataFirst terms apply. The OpenStreetMap layer is open data (ODbL) and comes from the `data-v1`
+release; coverage is good in the metros and patchy elsewhere.
+
+## Teaching notebooks and demo data
+
+`examples/teaching/` holds seven notebooks that build up from a first map to site selection, each with an "Open in
+Colab" badge. Notebooks 1 to 6 use `load_demo()`: real wards, official suburbs, sample points, candidate sites, drive
+and walk road networks and a WorldPop raster for central Cape Town, about 30 MB, downloaded on first use with no
+login. Notebook 7 moves to your own data and the whole country. See `examples/teaching/README.md`.
+
+```bash
+pip install "geosnap-southafrica[teaching]"
+```
+
+For an offline lab, copy the three demo files to each machine and set `GEOSNAP_SA_DEMO_DIR` to their folder.
 
 ## Census 2011 (income, dwellings, services, sub-places)
 
@@ -180,7 +264,9 @@ Only small derived tables are published, never raw source files. `worldpop_ward_
 CC BY 4.0, (c) WorldPop) holds each ward's summed population raster per year, so `years=[2015, ..., 2030]` needs no
 raster downloads. It is fetched once from the `data-v1` GitHub Release and cached; if it is not there the connector
 computes it locally. Maintainers: `geosnap-southafrica build-cache` (add `--amenities` for the national OpenStreetMap
-amenity counts, built from a Geofabrik extract; OSM data (c) OpenStreetMap contributors, ODbL), then attach the files to a release tagged `data-v1`.
+amenity counts and `--places` for the OSM place polygons, both built from a Geofabrik extract; OSM data
+(c) OpenStreetMap contributors, ODbL), then attach the files to a release tagged `data-v1`. The teaching demo is built
+with `geosnap-southafrica build-demo` and its three files go on a release tagged `demo-v1`.
 
 **OpenStreetMap coverage is uneven.** Treat amenity counts as *minimums of what is mapped*, not census counts: cities are mapped well
 (Cape Town has about 1,000 schools in OSM, close to the real number) but rural wards are under-mapped (nationally OSM holds roughly 11,000 of South
@@ -222,10 +308,13 @@ use `landcover` for what is there now.
 ## Install
 
 ```
-pip install -e .
+pip install geosnap-southafrica                 # core
+pip install "geosnap-southafrica[teaching]"     # plus road networks, maps and plotting for the notebooks
+pip install "geosnap-southafrica[all]"          # everything, including osmium for OpenStreetMap extracts
 ```
 
-Python >= 3.10. First use downloads the Stats SA workbook and the ward boundaries, and caches them under the geosnap data directory (`.../south_africa/`).
+Python >= 3.10. Optional extras: `network` (osmnx, for drive / walk catchments), `maps` (folium, for HTML maps), `osm`
+(osmium, for building OSM tables). First use downloads the Stats SA workbook and the ward boundaries, and caches them under the geosnap data directory (`.../south_africa/`).
 
 ## Check it works
 
@@ -240,4 +329,4 @@ pytest                                           # unit tests (no network)
 Unit tests cover the loaders, filters, suburbs and yearly series against synthetic data; the live self-test checks real downloads against published totals. `get_south_africa_population_surface()` (WorldPop 100 m dasymetric surfaces) is experimental. See `docs/methodology.md`. An `upstream/` folder describes how this could be proposed to geosnap itself.
 
 ## Data sources and licences
-Stats SA (ward statistical product) - Statistics South Africa; Municipal Demarcation Board (ward boundaries); WorldPop (CC BY 4.0); OpenStreetMap (ODbL). Code: MIT (see LICENSE).
+Stats SA (ward statistical product) - Statistics South Africa; Municipal Demarcation Board (ward boundaries); WorldPop (CC BY 4.0); OpenStreetMap (ODbL), including road networks, place polygons and Nominatim geocoding; City of Cape Town Open Data Portal (suburbs in the demo). Code: MIT (see LICENSE).

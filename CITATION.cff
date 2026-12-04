@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: Snyders
     given-names: Dylan
-version: 0.11.0
+version: 0.12.0
 date-released: 2026-12-04
 license: MIT
 repository-code: "https://github.com/dmtsnyders-maker/geosnap-southafrica"
@@ -17,5 +17,5 @@ keywords:
   - Stats SA
 abstract: >-
   Ward-level South African census data, suburbs, a modelled yearly series and environmental layers in
-  geosnap's long-form format, plus a radius coverage tool that lists the suburbs
-  within a straight-line distance of any set of points.
+  geosnap's long-form format, plus coverage tools: which suburbs lie within a distance or travel time
+  of any set of points, people covered, gaps and site selection.

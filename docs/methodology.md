@@ -29,3 +29,33 @@ of each area inside the circle is measured in an equal-area projection (EPSG:693
 99.9% or more (to allow for boundary slivers), "mostly inside" at `min_share` or more (default 95%), otherwise
 "partly inside". Population and household totals in the summary add up the fully and mostly inside areas only.
 Distances are straight-line, not travel time.
+
+## Travel-time catchments
+Each point snaps to its nearest network node. Dijkstra's shortest paths by travel time run out to the time budget
+(directed, so one-way streets count when driving). Every road reached is kept, and the last road on each path is cut
+at the fraction of it that the remaining time allows. The roads are buffered (50 m driving, 25 m walking, 35 m
+cycling), merged, and holes smaller than 1 km2 are filled so city blocks between reachable streets count as reached.
+Driving speeds use OSM `maxspeed`, else a fallback by road type (e.g. residential 30 km/h, primary 60 km/h); walking is
+4.8 km/h and cycling 15 km/h. `speed_factor` scales all speeds. The time to walk from the point to its snapped node is
+not subtracted; `snap_m` reports that distance.
+
+## Population in catchments
+WorldPop Global2 R2025A 100 m rasters; a cell counts when its centre is inside the catchment. The unique total sums
+the union of all catchments, part by part, so a person near several points is counted once.
+
+## Coverage gaps
+Each area is intersected with the union of all catchments and classed fully (>= 99.9%), mostly (>= `min_share`),
+partly or not covered. Nearest point and distance use great-circle distance from the area's representative point.
+`pickup_coverage` limits the gap table to areas within twice the catchment reach of a point (5 km radius gives 10 km).
+
+## Site selection
+Demand sits at each area's representative point with a weight (population by default). A candidate covers a demand
+point within `radius_m` (great-circle). Greedy selection adds the candidate covering the most uncovered weight until
+`n_sites` are chosen, which guarantees at least 63% of the optimum. `mclp` solves the maximal covering location
+problem (Church and ReVelle, 1974) exactly as a mixed-integer programme with PuLP. Existing sites' coverage is
+removed from the problem first.
+
+## Voronoi and nearest-point catchments
+Voronoi cells are built in an azimuthal equidistant projection centred on the points' mean, so distances are close
+to true within a city or province but not across the whole country. Nearest-by-road uses one multi-source Dijkstra
+run on the reversed graph, giving every node's travel time to its closest point.
